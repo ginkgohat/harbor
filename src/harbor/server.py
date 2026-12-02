@@ -970,6 +970,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     state cleanly and multiple instances share the same state naturally.
     """
 
+    def handle(self) -> None:
+        """Serve one connection, ignoring a client that simply went away.
+
+        A browser tab closing or reloading resets its keep-alive connection;
+        ``socketserver`` would print a full traceback to stderr for that.  It
+        is not an error on our side, so swallow it.
+        """
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            logger.debug("client disconnected: %s", self.client_address)
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
