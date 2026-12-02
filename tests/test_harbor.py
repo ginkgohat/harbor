@@ -1268,6 +1268,103 @@ def test_fetch_repos_updates_remote_tracking_refs(tmp_path):
     assert repo_status(repo)["behind"] == 1  # now the dashboard can see it
 
 
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def _has_ref(repo, ref):
+    return (
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _push_branch(seed, name):
+    _git(seed, "checkout", "-q", "-b", name)
+    (seed / f"{name.replace('/', '_')}.txt").write_text(name)
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-q", "-m", name)
+    _git(seed, "push", "-q", "origin", name)
+    _git(seed, "checkout", "-q", "main")
+
+
+def test_fetch_only_pulls_upstream_and_default_branch(tmp_path):
+    """Unrelated remote branches are not fetched (they made big repos time out)."""
+    _, seed, work = _make_origin_and_clones(tmp_path)
+    _push_branch(seed, "feat/other")  # pushed after the clone: work has never seen it
+    _git(work, "checkout", "-q", "-b", "mine")
+    _push_branch(seed, "mine")
+    # work has never fetched origin/mine, so wire the upstream by config.
+    _git(work, "config", "branch.mine.remote", "origin")
+    _git(work, "config", "branch.mine.merge", "refs/heads/mine")
+    (seed / "a.txt").write_text("one\nnew\n")
+    _git(seed, "commit", "-qam", "c2")
+    _git(seed, "push", "-q", "origin", "main")
+
+    assert fetch_repos({"work": {"name": "work", "path": str(work)}}) == []
+
+    assert _has_ref(work, "refs/remotes/origin/mine")  # current branch's upstream
+    assert _git(work, "rev-parse", "origin/main") == _git(seed, "rev-parse", "main")
+    assert not _has_ref(work, "refs/remotes/origin/feat/other")  # not needed
+
+
+def test_fetch_survives_upstream_deleted_on_remote(tmp_path):
+    """A merged-and-deleted feature branch must not stop main from refreshing."""
+    origin, seed, work = _make_origin_and_clones(tmp_path)
+    _push_branch(seed, "gone")
+    _git(work, "fetch", "-q", "origin")
+    _git(work, "checkout", "-q", "-b", "gone", "--track", "origin/gone")
+    _git(origin, "branch", "-q", "-D", "gone")
+    (seed / "a.txt").write_text("one\nnew\n")
+    _git(seed, "commit", "-qam", "c2")
+    _git(seed, "push", "-q", "origin", "main")
+
+    assert fetch_repos({"work": {"name": "work", "path": str(work)}}) == []
+    assert _git(work, "rev-parse", "origin/main") == _git(seed, "rev-parse", "main")
+
+
+def test_pull_ff_only_fast_forwards_without_fetching_other_branches(tmp_path):
+    from harbor.git import pull_ff_only
+
+    _, seed, work = _make_origin_and_clones(tmp_path)
+    _push_branch(seed, "feat/other")
+    (seed / "b.txt").write_text("two")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-qm", "c2")
+    _git(seed, "push", "-q", "origin", "main")
+
+    rc, _, err = pull_ff_only(str(work))
+
+    assert rc == 0, err
+    assert (work / "b.txt").exists()
+    assert not _has_ref(work, "refs/remotes/origin/feat/other")
+
+
+def test_pull_ff_only_refuses_diverged_branch(tmp_path):
+    from harbor.git import pull_ff_only
+
+    _, seed, work = _make_origin_and_clones(tmp_path)
+    for key, value in (("user.email", "t@t"), ("user.name", "T")):
+        _git(work, "config", key, value)
+    (work / "local.txt").write_text("local")
+    _git(work, "add", ".")
+    _git(work, "commit", "-qm", "local")
+    (seed / "b.txt").write_text("remote")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-qm", "remote")
+    _git(seed, "push", "-q", "origin", "main")
+
+    rc, _, _ = pull_ff_only(str(work))
+
+    assert rc != 0  # --ff-only semantics preserved
+    assert not (work / "b.txt").exists()
+
+
 def test_fetch_repos_reports_failures_without_raising(tmp_path):
     """A broken remote is reported, never raised."""
     plain = tmp_path / "plain"

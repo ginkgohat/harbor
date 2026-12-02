@@ -343,8 +343,71 @@ def _repo_name(repo: Repo | dict[str, Any]) -> str:
     return str(repo["name"])
 
 
+def _fetch_plan(path: str) -> tuple[str, list[str]] | None:
+    """Return ``(remote, branches)``: the only branches harbor needs fresh.
+
+    That is the current branch's upstream (what ahead/behind is measured
+    against) followed by the default branch (what the "main" cards compare
+    to).  A plain ``git fetch`` / ``git pull`` negotiates *every* branch on the
+    remote; in a repo with thousands of branches and multi-GB packs that alone
+    outlasts :data:`FETCH_TIMEOUT`, and each timeout leaves a ``tmp_pack_*``
+    behind.  Fetching two named branches stays at a few seconds regardless of
+    how many branches the remote has.
+
+    The default branch is only included when its remote-tracking ref already
+    exists locally, so a repo whose "default" is a local-only guess never makes
+    the whole fetch fail with "couldn't find remote ref".  Returns ``None``
+    when nothing can be resolved (the caller then falls back to a full fetch).
+    """
+    remote = "origin"
+    branches: list[str] = []
+    _, head, _ = run_git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    current = head.strip()
+    if current:
+        _, up_remote, _ = run_git(path, "config", "--get", f"branch.{current}.remote")
+        _, up_merge, _ = run_git(path, "config", "--get", f"branch.{current}.merge")
+        up_remote, up_merge = up_remote.strip(), up_merge.strip()
+        # remote "." means the upstream is a local branch: nothing to fetch.
+        if up_remote and up_remote != "." and up_merge.startswith("refs/heads/"):
+            remote = up_remote
+            branches.append(up_merge[len("refs/heads/") :])
+    default = _default_branch(path)
+    if default and default not in branches:
+        rc, _, _ = run_git(
+            path, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{default}"
+        )
+        if rc == 0:
+            branches.append(default)
+    return (remote, branches) if branches else None
+
+
+def fetch_tracked_branches(path: str, timeout: float) -> tuple[int | None, str, str]:
+    """Fetch the branches from :func:`_fetch_plan`; ``(rc, stdout, stderr)``.
+
+    Falls back to a plain ``git fetch`` when the plan is empty.  If the
+    upstream branch no longer exists on the remote (deleted after its PR was
+    merged — the common case for feature branches), the fetch is retried once
+    for the default branch alone so the rest of the dashboard stays fresh.
+    """
+    plan = _fetch_plan(path)
+    if plan is None:
+        return run_git(path, "fetch", "--quiet", timeout=timeout)
+    remote, branches = plan
+
+    def _run(names: list[str]) -> tuple[int | None, str, str]:
+        refspecs = [f"+refs/heads/{b}:refs/remotes/{remote}/{b}" for b in names]
+        return run_git(
+            path, "fetch", "--quiet", "--no-tags", remote, *refspecs, timeout=timeout
+        )
+
+    rc, out, err = _run(branches)
+    if rc not in (0, None) and len(branches) > 1 and "couldn't find remote ref" in err:
+        rc, out, err = _run(branches[1:])
+    return rc, out, err
+
+
 def fetch_remote(path: str, timeout: float = FETCH_TIMEOUT) -> str | None:
-    """Run ``git fetch --quiet`` in *path*; return a short error string or None.
+    """Fetch the branches harbor displays in *path*; return an error string or None.
 
     ``git status --porcelain=v2 --branch`` derives ahead/behind from the
     *local* remote-tracking refs, so without a fetch a repo whose upstream has
@@ -356,7 +419,7 @@ def fetch_remote(path: str, timeout: float = FETCH_TIMEOUT) -> str | None:
     Failures (no remote, offline, auth) are returned, not raised: local status
     is still useful and one broken remote must not fail the whole refresh.
     """
-    rc, out, err = run_git(path, "fetch", "--quiet", timeout=timeout)
+    rc, out, err = fetch_tracked_branches(path, timeout)
     if rc == 0:
         return None
     detail = (err or out).strip() or "git fetch failed"
@@ -530,6 +593,20 @@ def clear_stale_index_lock(path: str) -> str | None:
     return lock
 
 
+def pull_ff_only(path: str) -> tuple[int | None, str, str]:
+    """Fast-forward the current branch; ``(rc, stdout, stderr)``.
+
+    Equivalent to ``git pull --ff-only`` but fetches only the branches harbor
+    cares about (see :func:`_fetch_plan`) instead of every branch on the
+    remote, then fast-forwards to the upstream.  Shared by :func:`pull_one` and
+    :func:`do_action` so the two pull paths cannot drift apart.
+    """
+    rc, out, err = fetch_tracked_branches(path, PULL_TIMEOUT)
+    if rc != 0:
+        return rc, out, err
+    return run_git(path, "merge", "--ff-only", "@{u}", timeout=PULL_TIMEOUT)
+
+
 def pull_one(repo: Repo | dict[str, Any], q: queue.Queue[dict[str, Any]]) -> None:
     """Pull a single repo, pushing progress events to *q*."""
     name = _repo_name(repo)
@@ -544,7 +621,7 @@ def pull_one(repo: Repo | dict[str, Any], q: queue.Queue[dict[str, Any]]) -> Non
         q.put({"repo": name, "status": "skipped", "message": reason})
         return
 
-    rc, out, err = run_git(path, "pull", "--ff-only", timeout=PULL_TIMEOUT)
+    rc, out, err = pull_ff_only(path)
     note = "cleared stale index.lock; " if cleared else ""
     if rc == 0:
         q.put(
@@ -618,7 +695,7 @@ def do_action(
             return ActionOutcome(
                 ok=False, output=f"skipped: {reason}", status="skipped"
             )
-        rc, out, err = run_git(repo_path, "pull", "--ff-only", timeout=PULL_TIMEOUT)
+        rc, out, err = pull_ff_only(repo_path)
     elif action == "stash":
         rc, out, err = run_git(repo_path, "stash", "push", "-u", "-m", "harbor")
     elif action == "discard":

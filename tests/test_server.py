@@ -2409,3 +2409,24 @@ def test_pull_all_refreshes_status_snapshot(monkeypatch):
     seen = _drain_queue(job_id)
     assert any(item.get("done") for item in seen)
     assert app.repo_status == {"/r1": pulled}
+
+
+@pytest.mark.parametrize("exc", [ConnectionResetError, BrokenPipeError])
+def test_handler_swallows_client_disconnect(exc):
+    """A browser resetting its keep-alive connection is not a server error."""
+    h = server.Handler.__new__(server.Handler)
+    h.client_address = ("127.0.0.1", 1)
+    with patch.object(http.server.BaseHTTPRequestHandler, "handle", side_effect=exc):
+        h.handle()  # must not raise
+
+
+def test_handler_handle_still_raises_real_errors():
+    h = server.Handler.__new__(server.Handler)
+    h.client_address = ("127.0.0.1", 1)
+    with (
+        patch.object(
+            http.server.BaseHTTPRequestHandler, "handle", side_effect=ValueError("x")
+        ),
+        pytest.raises(ValueError),
+    ):
+        h.handle()
