@@ -50,6 +50,39 @@ jobs:
       - name: Run frontend JS tests
         run: node tests/frontend/test-utils.js
 
+      # Dependabot bumps the `playwright` pin in pyproject.toml but does not
+      # update the e2e job's container image in this workflow, so guard against
+      # the two drifting apart (see the note above the e2e job).
+      - name: Check Playwright pin matches e2e image
+        run: |
+          python - <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text())
+          dev = pyproject["project"]["optional-dependencies"]["dev"]
+          pins = [dep for dep in dev if dep.startswith("playwright==")]
+          if len(pins) != 1:
+              sys.exit(f"expected exactly one playwright== pin in dev deps, found: {pins}")
+          pinned = pins[0].split("==", 1)[1]
+
+          ci = Path(".github/workflows/ci.yml").read_text()
+          match = re.search(r"mcr\.microsoft\.com/playwright/python:v([^\s\"']+)", ci)
+          if not match:
+              sys.exit("could not find a playwright/python image tag in ci.yml")
+          image_tag = match.group(1)
+
+          expected = f"{pinned}-noble"
+          if image_tag != expected:
+              sys.exit(
+                  f"Playwright version drift: pyproject.toml pins playwright=={pinned} "
+                  f"but ci.yml uses playwright/python:v{image_tag} (expected v{expected})"
+              )
+          print(f"OK: playwright=={pinned} matches ci.yml image tag v{image_tag}")
+          PY
+
   build:
     name: Build & Package
     runs-on: ubuntu-latest
@@ -168,14 +201,14 @@ jobs:
   # Runs inside the official Playwright Python image: Python 3.12 + Chromium +
   # every system library baked in, so no apt installs and no browser download
   # are needed.  The tag MUST stay in sync with the pinned `playwright` version
-  # in pyproject.toml (both v1.62.0) — on a mismatch `playwright install` would
+  # in pyproject.toml (both v1.66.1) — on a mismatch `playwright install` would
   # silently re-download the browser and the image's cache is wasted.
   e2e:
     name: E2E (browser)
     needs: [lint]
     runs-on: ubuntu-latest
     container:
-      image: mcr.microsoft.com/playwright/python:v1.62.0-noble
+      image: mcr.microsoft.com/playwright/python:v1.66.1-noble
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
